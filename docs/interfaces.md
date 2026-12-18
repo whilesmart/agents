@@ -9,7 +9,13 @@ is rejected. Model implementations must obey context cancellation.
 
 A model may propose only tool names supplied in the current request. Tool
 arguments are untrusted JSON. The runtime validates the complete call batch
-before running its first action. Validation does not replace application-level
+before running its first action. When a call names an unknown tool or its
+arguments fail the schema, no call in the batch runs. Each call gets a failed
+result instead: `unknown_tool` or `invalid_arguments` with the reason, or
+`not_run` for a valid call in the same batch. The model can then correct the
+batch. After three such batches in a row, `Run` returns `ErrInvalidToolCall`
+naming the tool and the reason. A call without an ID, or with a repeated ID,
+still stops the run. Validation does not replace application-level
 rules such as ownership, resource access or publication policy.
 
 ## Host
