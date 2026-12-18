@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -82,8 +83,48 @@ func TestValidateWholeBatchBeforeAnySideEffect(t *testing.T) {
 		m := modelFunc(func(context.Context, Request) (Response, error) {
 			return Response{Complete: true, Calls: []Call{{ID: "first", Name: "save", Arguments: json.RawMessage(`{"title":"valid"}`)}, {ID: "second", Name: "save", Arguments: json.RawMessage(argument)}}}, nil
 		})
-		if _, err := instance(h, m).Run(context.Background(), "r", "a", nil); err == nil || len(h.calls) != 0 {
-			t.Fatalf("partial execution for %s", argument)
+		_, err := instance(h, m).Run(context.Background(), "r", "a", nil)
+		if !errors.Is(err, ErrInvalidToolCall) || !strings.Contains(err.Error(), "save: The arguments do not match") || len(h.calls) != 0 {
+			t.Fatalf("partial execution or wrong error for %s: %v", argument, err)
+		}
+	}
+}
+func TestModelCorrectsAnInvalidBatch(t *testing.T) {
+	h := &host{result: ToolResult{State: "succeeded", Output: json.RawMessage(`{"saved":true}`)}}
+	var seen []Message
+	count := 0
+	m := modelFunc(func(_ context.Context, r Request) (Response, error) {
+		count++
+		switch count {
+		case 1:
+			return Response{Complete: true, Calls: []Call{{ID: "good", Name: "save", Arguments: json.RawMessage(`{"title":"valid"}`)}, {ID: "bad", Name: "save", Arguments: json.RawMessage(`{"name":"wrong"}`)}, {ID: "missing", Name: "delete", Arguments: json.RawMessage(`{}`)}}}, nil
+		case 2:
+			seen = r.Messages
+			return Response{Complete: true, Calls: []Call{{ID: "again", Name: "save", Arguments: json.RawMessage(`{"title":"valid"}`)}}}, nil
+		}
+		return Response{Complete: true, Text: "Saved"}, nil
+	})
+	result, err := instance(h, m).Run(context.Background(), "r", "a", []Message{{Role: "user", Content: "Save"}})
+	if err != nil || result.Text != "Saved" || len(h.calls) != 1 || len(result.Actions) != 1 {
+		t.Fatalf("%+v %v", result, err)
+	}
+	want := map[string]string{"good": "not_run", "bad": "invalid_arguments", "missing": "unknown_tool"}
+	if len(seen) != 5 {
+		t.Fatalf("messages before the correction: %+v", seen)
+	}
+	for _, message := range seen[2:] {
+		var answer ToolResult
+		if message.Role != "tool" || json.Unmarshal([]byte(message.Content), &answer) != nil || answer.State != "failed" || answer.Failure == nil || answer.Failure.Code != want[message.CallID] || answer.Failure.Message == "" {
+			t.Fatalf("answer to %s: %s", message.CallID, message.Content)
+		}
+	}
+}
+func TestCallsWithoutUsableIDsStopTheRun(t *testing.T) {
+	for _, calls := range [][]Call{{{Name: "save", Arguments: json.RawMessage(`{"title":"x"}`)}}, {{ID: "same", Name: "save", Arguments: json.RawMessage(`{"title":"x"}`)}, {ID: "same", Name: "save", Arguments: json.RawMessage(`{"title":"y"}`)}}} {
+		h := &host{}
+		m := modelFunc(func(context.Context, Request) (Response, error) { return Response{Complete: true, Calls: calls}, nil })
+		if _, err := instance(h, m).Run(context.Background(), "r", "a", nil); err == nil || errors.Is(err, ErrInvalidToolCall) || len(h.calls) != 0 {
+			t.Fatalf("%+v: %v", calls, err)
 		}
 	}
 }

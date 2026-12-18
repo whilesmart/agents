@@ -63,7 +63,9 @@ All three callbacks are required; there is no implicit permission or free usage.
 
 `Runtime` checks cancellation and execution authority between model calls and
 tool actions. Every call in a model response is checked against its registered
-schema before any of that response's tools execute. Truncated responses stop
+schema before any of that response's tools execute. An invalid call is
+answered with a failed result the model can correct, and `ErrInvalidToolCall`
+ends the run after three invalid responses in a row. Truncated responses stop
 execution. Read results may be compacted in model context while original action
 results and receipts remain in the returned history. Receipts are excluded
 from model context to avoid duplicating outputs or exposing audit metadata.

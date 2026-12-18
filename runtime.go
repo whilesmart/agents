@@ -15,6 +15,13 @@ var ErrIncomplete = errors.New("agent response is incomplete")
 var ErrWaiting = errors.New("agent action requires approval or reconciliation")
 var ErrStepCeiling = errors.New("agent reached the step ceiling before completing")
 
+// ErrInvalidToolCall means the model kept requesting tools that do not exist or with arguments that do not match
+// their input schema, after being told what was wrong each time. The wrapped message names the tool and the reason.
+var ErrInvalidToolCall = errors.New("agent kept making invalid tool calls")
+
+// invalidBatchLimit is how many batches in a row may contain an invalid call before the run stops.
+const invalidBatchLimit = 3
+
 // MaxSteps is the upper bound on Limits.Steps. It is a runaway safety ceiling,
 // not a usage governor: set it high enough that real multi-resource work never
 // reaches it.
@@ -110,6 +117,7 @@ func (r Runtime) Run(ctx context.Context, runID, attemptID string, messages []Me
 	messages = append([]Message(nil), messages...)
 	ordinal := 0
 	readResults := map[string]int{}
+	invalidBatches := 0
 	remaining := l.TotalTokens
 	for step := 0; step < l.Steps; step++ {
 		if err = ctx.Err(); err != nil {
@@ -204,16 +212,35 @@ func (r Runtime) Run(ctx context.Context, runID, attemptID string, messages []Me
 		}
 		messages = append(messages, Message{Role: "assistant", Content: response.Text, Calls: response.Calls})
 		ids := map[string]bool{}
-		for _, call := range response.Calls {
-			tool, exists := byName[call.Name]
-			if !exists || call.ID == "" || ids[call.ID] || !json.Valid(call.Arguments) {
+		rejected := make([]*Failure, len(response.Calls))
+		invalid := -1
+		for i, call := range response.Calls {
+			if call.ID == "" || ids[call.ID] {
 				return result, errors.New("invalid tool call")
 			}
 			ids[call.ID] = true
-			if err := validateInput(tool.InputSchema, call.Arguments); err != nil {
-				return result, errors.New("tool arguments do not match the registered schema")
+			rejected[i] = rejectCall(byName, call)
+			if rejected[i] != nil && invalid < 0 {
+				invalid = i
 			}
 		}
+		if invalid >= 0 {
+			invalidBatches++
+			if invalidBatches >= invalidBatchLimit {
+				return result, fmt.Errorf("%w: %s: %s", ErrInvalidToolCall, response.Calls[invalid].Name, rejected[invalid].Message)
+			}
+			// No call in the batch runs, so the model can resend the whole batch corrected.
+			for i, call := range response.Calls {
+				failure := rejected[i]
+				if failure == nil {
+					failure = &Failure{Code: "not_run", Message: "Not run because another call in the same response was invalid. Send it again with the corrected calls."}
+				}
+				data, _ := json.Marshal(ToolResult{State: "failed", Failure: failure})
+				messages = append(messages, Message{Role: "tool", CallID: call.ID, Content: string(data)})
+			}
+			continue
+		}
+		invalidBatches = 0
 		for _, call := range response.Calls {
 			tool := byName[call.Name]
 			if err = r.Host.Checkpoint(ctx); err != nil {
@@ -260,4 +287,26 @@ func (r Runtime) Run(ctx context.Context, runID, attemptID string, messages []Me
 		}
 	}
 	return result, ErrStepCeiling
+}
+
+// rejectCall says why the model's call cannot run, in words the model can act on, or nil when it can.
+func rejectCall(tools map[string]Tool, call Call) *Failure {
+	tool, exists := tools[call.Name]
+	if !exists {
+		return &Failure{Code: "unknown_tool", Message: "There is no tool named " + truncateReason(call.Name) + ". Use one of the tools provided."}
+	}
+	if !json.Valid(call.Arguments) {
+		return &Failure{Code: "invalid_arguments", Message: "The arguments are not valid JSON."}
+	}
+	if err := validateInput(tool.InputSchema, call.Arguments); err != nil {
+		return &Failure{Code: "invalid_arguments", Message: "The arguments do not match the tool's input schema: " + truncateReason(err.Error())}
+	}
+	return nil
+}
+
+func truncateReason(reason string) string {
+	if len(reason) <= 1000 {
+		return reason
+	}
+	return strings.ToValidUTF8(reason[:1000], "") + "..."
 }
